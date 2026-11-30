@@ -213,12 +213,16 @@ MD5 仅用于关联既有样本，不作为可信性判断。磁盘上的 FNE �
 | --- | --- |
 | `expected_base_hash mismatch` | XML 重新 `read_real_file`；`code_files` 刷新后重新 `read_file`，合并改动后再提交 |
 | `window_isolated_validation_failed` | EideCore 加载预检失败；查看 `source_validation`，此阶段未修改当前 IDE |
+| `window_reload_verification_mismatch` / `window_reload_verification_extra_files` | 回包与重载内存存在差异。先读 `transaction_status` 确认已回滚还是需检查恢复状态，再核对 `verification_file`、两侧方法身份及字段值；`/methods/N` 不是事件错位结论。不原样重试、不换写工具或删方法来绕过 |
+| `window_packager_failed` | 查看 `packager_output` 和 `failure_stage`；可能是请求、依赖或工具版本问题，不能仅凭该码认定工程损坏。连续逐控件 worker / 长耗时需核对实际 e-packager 版本，不以延长超时代替排查 |
+| `no_changes=true` / `transaction_status=no_changes` | 输入与当前 XML 相同，未执行回包/重载。不是“改动成功”，也不能证明重载路径正常 |
+| `window_pack_property_mismatch: 窗口/扩展属性数据` | 新窗口传空扩展数据被回包器初始化的误报已修复；新节点可省略该字段或传空串。已有非空数据的主动改写仍需持久化，不要忽略所有差异来绕过校验 |
 | `source_validation.performed=false` | 未安装 EideCore，跳过独立加载预检；不代表执行过编译校验 |
 | `window_event_handler_cannot_be_shared` | 每个事件绑定使用独立处理器，共用逻辑抽为普通子程序 |
 | `window_event_symbol_ambiguous` | 自动解绑改名无法确定符号归属，通过 `code_files` 显式提交方法和引用修改 |
 | `window_project_changed_after_reload` / `rollback_skipped` | 加载后存在外部修改，不能覆盖；先查真实状态及 `safety_snapshot`，不要盲目重发或恢复 |
 
-失败检查 `rolled_back`，成功检查 `verified`；XML 撤回需重交旧 XML 和相关代码，`restore_file_snapshot` 仅适用于 TXT 页。超时不能证明事务尚未执行。
+失败先检查 `transaction_status` 与 `message/hint/retry_action`：`not_committed` 表示本事务未提交，`rolled_back` 才表示已恢复原快照，`recovery_required` 须先核对当前工程及安全快照。未知原因先报告原始错误与有限结论，不把校验拒绝说成事件损坏或必须手工删除。XML 撤回需重交旧 XML 和相关代码，`restore_file_snapshot` 仅适用于 TXT 页。超时不能证明事务尚未执行；已有 `committed` 但镜像刷新失败时先刷新镜像，不再次写入。
 
 ## 生命周期 Hooks、只读子代理与项目记忆
 
@@ -232,6 +236,9 @@ MD5 仅用于关联既有样本，不作为可信性判断。磁盘上的 FNE �
 | `Stop` Hook 未无限重跑 | 达到 `maxStopHookRetries` 保护上限，且续跑时已传入 `stop_hook_active=true` | 在 `Stop` Hook 中检查 `stop_hook_active` 字段，避免持续阻断 |
 | `explore_codebase` 拒绝执行写入/Shell/MCP 或并发受限 | 子代理采用双层只读白名单（禁止任何写入、Shell、外部 MCP 与递归调用），且进程内并发上限为 3；达到最大轮数或超时会主动收口 | 修改源码/执行命令须由主对话承担；可在「AI 其他设置 → 只读子代理」调整最大轮数（2~20）或切换更快的模型端点 |
 | 无法提炼或写入项目记忆（`MEMORY.md`） | 当前未打开已保存到磁盘的 `.e`/`.ec` 源码，或未点击审阅卡片上的「确认写入记忆」 | 先打开并保存目标工程；AI 与工具栏「记忆」按钮均只生成审阅卡片，绝不绕过确认直接写盘 |
+| 外部 MCP 报 HTTP 401 或 OAuth 动态注册失败 | 远端 HTTP MCP 要求 OAuth 2.0 授权或令牌已失效且无 `refresh_token`，或授权服务器未提供 RFC 7591 `registration_endpoint` | 在「MCP → AI 对话接入」勾选启用 OAuth 2.0（若不支持 DCR 则填写静态 Client ID 与 Scopes），点击「OAuth 登录」完成浏览器授权；令牌加密保存在 `AIMcpOAuthTokens.json` |
+| 外部 MCP 工具未直接出现在首轮工具列表 | 单服开启了「延迟加载工具」或全部已启用外部 MCP 工具总数超过 20 个，触发了客户端 BM25 延迟加载 | 属正常上下文优化；内置 AI 会自动调用 `tool_search` 按需检索并激活工具，无需关闭服务 |
+| 本轮变更审阅卡片点击「回滚此页」提示快照不可用 | 内存页级快照缓存会在原生窗口提交、`delete_file` 或 IDE 重启后清空，且 `restore_file_snapshot` 不支持窗口 XML/资源/模块 | 直接使用卡片底部的「整轮回滚」通过该轮前 `.BAK` 工程快照原子恢复（保留对话历史与安全快照） |
 
 ## AI 接口与组件安装
 

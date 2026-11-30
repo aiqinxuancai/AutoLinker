@@ -4,11 +4,13 @@ description: >-
   How to use AutoLinker — the 易语言 (E-language) AI Agent support library and
   local MCP server. Covers install, unified multi-protocol streaming AI chat,
   5-tier permission presets & command allowlist, session rewind/fork & @/$
-  context references, Plan/Goal modes, read-only exploration subagent
+  context references, turn-level change summary & unified Diff review/rollback,
+  Plan/Goal modes, read-only exploration subagent
   (explore_codebase), lifecycle Hooks (hooks.json), layered AGENTS.md &
   cross-session project memory (MEMORY.md), right-click AI menu, per-source
   linker switching, dynamic/static ec auto-swap, project build profiles,
-  EideCore compile, native window XML editing, external MCP session pool &
+  EideCore compile, native window XML editing, external MCP session pool /
+  BM25 deferred tool search / resources / prompts / OAuth 2.0 &
   local MCP HTTP gateway, multi-instance routing, and provider setup (CONFIG.md).
   Use this whenever a task involves running, configuring, or driving AutoLinker,
   understanding its code-reading model, or connecting an external AI agent to an
@@ -45,7 +47,9 @@ loaded `AutoLinker.fne` after the current IDE exits; follow the page prompts.
 
 Config lives at `{易语言安装目录}\AutoLinker\AIConfig.json`; global hooks at
 `{易语言安装目录}\AutoLinker\hooks.json` (project hook trust store at
-`AIHookTrust.json`); logs at `{易语言安装目录}\AutoLinker\Log`.
+`AIHookTrust.json`); DPAPI-encrypted MCP OAuth tokens at
+`{易语言安装目录}\AutoLinker\AIMcpOAuthTokens.json`; logs at
+`{易语言安装目录}\AutoLinker\Log`.
 
 ## Feature map (what a user can do)
 
@@ -58,9 +62,15 @@ and Goal Mode):
   spill to per-session `tool-output/` files (read back with `read_tool_output`),
   combined with old-output pruning, a manual compact button, and HTTP 400/413
   overflow auto-compaction. Same-batch read-only tools execute in parallel.
-- **5-tier permission presets & ConPTY shell**: decouples source edits from
-  local shell execution (`手动` / `只读` / `自动允许源码修改` / `命令白名单` /
-  `全自动`) with persistent safe-command allowlist rules. Windows 10/11 prefers
+- **5-tier permission presets, prefix command allowlist & ConPTY shell**:
+  decouples source edits from local shell execution (`手动` / `只读` /
+  `自动允许源码修改` / `命令白名单` / `全自动`). `全自动` runs normal dev
+  commands (including PowerShell `$` vars, `Start-Process`, inline scripts, and
+  pipelines), prompts with explicit reasons for destructive commands
+  (`Remove-Item`/`del`/`taskkill`/`git reset --hard`/`iex`), and hard-blocks
+  catastrophic commands (`format`/`diskpart`/`shutdown`/`-EncodedCommand`).
+  General command prefix rules can be added from the approval card or managed
+  under **AI 其他设置 → 常规与搜索 → 本机命令白名单**. Windows 10/11 prefers
   native ConPTY with `write_stdin`, ANSI stripping, and live tail preview.
 - **Session rewind, fork & search**: rewind to any user turn (optionally rolling
   back the `.BAK` project snapshot captured before that turn), fork a new
@@ -78,6 +88,20 @@ and Goal Mode):
   `{易语言安装目录}\AutoLinker\hooks.json`; project hooks
   (`.autolinker/hooks.json`, `{stem}.hooks.json`) require explicit user trust by
   normalized path + SHA-256 (`AIHookTrust.json`) before running.
+- **External MCP full protocol, BM25 deferred search & OAuth 2.0**: persistent
+  stdio/HTTP session pool with lazy startup, per-server allow/deny lists,
+  client-side BM25 `tool_search` (auto-deferred per server or when total >20
+  tools, dynamically activating schemas across all 4 protocol adapters),
+  `resources`/`prompts` internal read-only tools (`list_mcp_resources`,
+  `read_mcp_resource`, `list_mcp_prompts`, `get_mcp_prompt`), and standard
+  OAuth 2.0 (RFC 9728/8414/OIDC discovery, RFC 7591 DCR, PKCE S256 loopback
+  callback, Windows DPAPI storage in `AIMcpOAuthTokens.json`, auto 401 refresh).
+- **Turn-level change summary & unified Diff review**: aggregates all 12
+  project-modifying tools per turn (source assemblies/classes/fixed tables,
+  native window XML, binary resources, `.ec` modules, support libraries),
+  merging repeated edits to the same file into one net unified diff with
+  instant file switching, single-page snapshot rollback (`restore_file_snapshot`),
+  and full-turn atomic `.BAK` rollback while preserving chat history.
 
 ### 2. Right-click AI menu (in the code editor)
 - **AI优化函数** — equivalence-preserving optimize of the current function
@@ -95,18 +119,18 @@ and Goal Mode):
   prefix (up to 16 KB, chat only). Two review-gated entry points — the toolbar
   「记忆」 button and the internal `propose_project_memory` tool — never write
   directly to disk; both emit an inline editable review card requiring user
-  confirmation. Both files can be edited via the two tabs in
-  工具菜单 → AutoLinker 设置 → 当前项目 AGENTS.md.
+  confirmation. Both files (plus global system prompts) can be edited via the tabs in
+  工具菜单 → AutoLinker 设置 → 提示词配置.
 
 ### 4. Per-source linker switching
-Add and edit `link.ini` configs at 工具菜单 → AutoLinker 设置 → 链接器, then
+Add and edit `link.ini` configs at 工具菜单 → AutoLinker 设置 → 链接器自动切换, then
 switch the active linker for the current source under 主菜单 → 编译.
 
 ### 5. Dynamic/static ec auto-swap on debug/compile
 Keep a pair of ec files (dynamic + static) for one module in the **same
 folder**. AutoLinker swaps the imported module automatically: static on
 "开始编译", dynamic on "开始调试" (typical for VMP SDK, ExDui). Configure via
-工具菜单 → AutoLinker 设置 → EC 模块切换. You must first reference either ec.
+工具菜单 → AutoLinker 设置 → 模块自动切换. You must first reference either ec.
 
 ### 6. Core-library C++ rewrite (perf / anti-crack / AV-evasion-for-defense)
 Replace core-lib functions with modern C++ (`.lib`, 32-bit). Configure the
@@ -130,15 +154,15 @@ to a config file or an obsolete standalone dialog:
 
 | Settings tab | Location and purpose |
 | --- | --- |
-| AI 模型 | Configure endpoints, endpoint groups, API keys, protocols, thinking level, and image input |
+| 模型配置 | Configure endpoints, endpoint groups, API keys, protocols, thinking level, and image input |
+| 提示词配置 | Edit `{文件名}.AGENTS.md` project specs, `{文件名}.MEMORY.md` cross-session memory, and global system prompts |
 | AI 其他设置 | Three sub-tabs: 「常规与搜索」 (source edit mode, compile backend, project memory toggle, web search), 「只读子代理」 (subagent enable, endpoint/group override, max rounds), 「生命周期 Hooks」 (global `hooks.json` editor/template and project hook trust management) |
-| 备份与恢复 | Manage AI chat, scheduled, and tool-write `.BAK` snapshots and project restore |
-| MCP 服务 | Local MCP gateway access mode + external MCP servers (persistent session pool, lazy stdio, per-server tool filtering, image results) |
+| MCP | Local MCP gateway access mode + external MCP servers (persistent session pool, lazy stdio, tool filtering, BM25 deferred `tool_search`, `resources`/`prompts`, and OAuth 2.0 login) |
 | SKILL | Install, enable, disable, update, open, or remove global/project skills |
+| 备份与恢复 | Manage AI chat, scheduled, and tool-write `.BAK` snapshots and project restore |
 | AI 对话配色 | Choose a built-in theme or create, copy, rename, delete, and edit custom themes |
-| 当前项目 AGENTS.md | Two-tab editor for `{文件名}.AGENTS.md` project specs and `{文件名}.MEMORY.md` cross-session memory |
-| 链接器 | Manage `link.ini`; select the active linker under 主菜单 → 编译 |
-| EC 模块切换 | Maintain dynamic/static ec switching rules |
+| 链接器自动切换 | Manage `link.ini`; select the active linker under 主菜单 → 编译 |
+| 模块自动切换 | Maintain dynamic/static ec switching rules |
 | 核心库函数重写 | Maintain force-linked `.lib` rules |
 | 编译配置 | Maintain per-project build targets, static compile, and pre/post PowerShell actions |
 | IDE 增强 | Log center, compile-log Hook, debug-output fast-path, and hidden generic-type options |
