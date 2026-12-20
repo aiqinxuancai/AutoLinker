@@ -236,8 +236,7 @@ bool ReadFileBytesLimited(const std::filesystem::path& path, std::string& outByt
 		return false;
 	}
 	outBytes.assign(std::istreambuf_iterator<char>(file), std::istreambuf_iterator<char>());
-	// 常量表包含转义后的长文本。分页、搜索和编辑基线都需要整表，不能按字节截断正文。
-	if (outBytes.size() > kMaxReadBytes && _wcsicmp(path.filename().c_str(), L".常量.txt") != 0) {
+	if (outBytes.size() > kMaxReadBytes) {
 		outBytes.resize(kMaxReadBytes);
 		outTruncated = true;
 	}

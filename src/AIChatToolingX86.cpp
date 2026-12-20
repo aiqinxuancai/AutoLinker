@@ -20,7 +20,6 @@
 #include "..\\thirdparty\\json.hpp"
 #include "AIService.h"
 #include "ConfigManager.h"
-#include "ConstantTableEditor.h"
 #include "DependencyCatalogCache.h"
 #include "IDEFacade.h"
 #include "EideInternalTextBridge.h"
@@ -780,42 +779,50 @@ bool TryGetProgramItemByNameForAI(
 	return true;
 }
 
-static std::string GetTextArgumentUtf8ForAI(const nlohmann::json& args, const char* key)
+size_t CountExactOccurrencesForAI(const std::string& text, const std::string& needle)
 {
-	const auto it = args.find(key);
-	return it != args.end() && it->is_string() ? it->get<std::string>() : std::string();
+	if (needle.empty()) {
+		return 0;
+	}
+
+	size_t count = 0;
+	size_t pos = 0;
+	while ((pos = text.find(needle, pos)) != std::string::npos) {
+		++count;
+		pos += needle.size();
+	}
+	return count;
+}
+
+bool ReplaceExactlyOnceForAI(
+	const std::string& source,
+	const std::string& oldText,
+	const std::string& newText,
+	std::string& outResult,
+	size_t& outMatchCount)
+{
+	outResult.clear();
+	const std::string normalizedOldText = NormalizeRealCodeLineBreaksToCrLf(oldText);
+	const std::string normalizedNewText = NormalizeRealCodeLineBreaksToCrLf(newText);
+	outMatchCount = CountExactOccurrencesForAI(source, normalizedOldText);
+	if (outMatchCount != 1) {
+		return false;
+	}
+
+	const size_t pos = source.find(normalizedOldText);
+	outResult.reserve(source.size() - normalizedOldText.size() + normalizedNewText.size());
+	outResult.append(source.substr(0, pos));
+	outResult.append(normalizedNewText);
+	outResult.append(source.substr(pos + normalizedOldText.size()));
+	return true;
 }
 
 std::string GetJsonStringArgumentLocal(const nlohmann::json& args, const char* key)
 {
-	return Utf8ToLocalText(GetTextArgumentUtf8ForAI(args, key));
-}
-
-// 常量源码含大量反斜杠转义，GBK 汉字的尾字节也可能是反斜杠。按 UTF-8 匹配，再转回 IDE 编码。
-static bool ApplyMappedPageEditsForAI(
-	const ProgramTreeItemInfo& item,
-	const std::string& baseCode,
-	std::vector<RealPageTextEditRequest> edits,
-	bool failOnUnmatched,
-	std::string& candidateCode,
-	std::vector<RealPageTextEditApplyResult>& results,
-	std::string& error)
-{
-	if (item.typeKey == "const_resource") {
-		const auto source = ConvertCodePage(baseCode, CP_ACP, CP_UTF8);
-		std::string candidateUtf8;
-		if (!ApplyRealPageTextEdits(source, edits, failOnUnmatched, candidateUtf8, results, error)) {
-			return false;
-		}
-		candidateCode = Utf8ToLocalText(candidateUtf8);
-		return true;
+	if (!args.contains(key) || !args[key].is_string()) {
+		return std::string();
 	}
-
-	for (auto& edit : edits) {
-		edit.oldText = Utf8ToLocalText(edit.oldText);
-		edit.newText = Utf8ToLocalText(edit.newText);
-	}
-	return ApplyRealPageTextEdits(baseCode, edits, failOnUnmatched, candidateCode, results, error);
+	return Utf8ToLocalText(args[key].get<std::string>());
 }
 
 bool GetJsonBoolArgument(const nlohmann::json& args, const char* key, bool defaultValue)
@@ -863,6 +870,34 @@ bool IsFixedTableProgramItemForAI(const ProgramTreeItemInfo& item)
 		item.typeKey == "const_resource";
 }
 
+std::string JoinLinesWithCrLfForAI(const std::vector<std::string>& lines)
+{
+	std::string text;
+	for (size_t i = 0; i < lines.size(); ++i) {
+		if (i != 0) {
+			text += "\r\n";
+		}
+		text += lines[i];
+	}
+	return text;
+}
+
+std::string ExtractConstResourceNameForAI(const std::string& line)
+{
+	const std::string trimmed = TrimAsciiCopy(line);
+	const std::string directive = ".常量";
+	if (trimmed.rfind(directive, 0) != 0) {
+		return std::string();
+	}
+
+	std::string remain = TrimAsciiCopy(trimmed.substr(directive.size()));
+	const size_t comma = remain.find(',');
+	if (comma != std::string::npos) {
+		remain = remain.substr(0, comma);
+	}
+	return TrimAsciiCopy(remain);
+}
+
 bool TryReadWorkspaceMirrorTextLocalForAI(
 	const std::string& filePathUtf8,
 	std::string& outTextLocal,
@@ -897,6 +932,40 @@ bool TryReadWorkspaceMirrorTextLocalForAI(
 		outError = std::string("read workspace mirror file exception: ") + ex.what();
 		return false;
 	}
+}
+
+std::string MergeConstResourceLongTextPlaceholdersForAI(
+	const std::string& targetCode,
+	const std::string& fullConstCode)
+{
+	std::unordered_map<std::string, std::string> fullLineByName;
+	for (const std::string& line : SplitLinesCopyForAI(NormalizeLineBreaksForAI(fullConstCode))) {
+		if (line.find("<文本长度:") != std::string::npos) {
+			continue;
+		}
+		const std::string name = ExtractConstResourceNameForAI(line);
+		if (!name.empty()) {
+			fullLineByName[name] = line;
+		}
+	}
+	if (fullLineByName.empty()) {
+		return targetCode;
+	}
+
+	std::vector<std::string> targetLines = SplitLinesCopyForAI(NormalizeLineBreaksForAI(targetCode));
+	bool changed = false;
+	for (std::string& line : targetLines) {
+		if (line.find("<文本长度:") == std::string::npos) {
+			continue;
+		}
+		const std::string name = ExtractConstResourceNameForAI(line);
+		const auto it = fullLineByName.find(name);
+		if (it != fullLineByName.end()) {
+			line = it->second;
+			changed = true;
+		}
+	}
+	return changed ? JoinLinesWithCrLfForAI(targetLines) : targetCode;
 }
 
 bool OpenFixedTablePageForAI(const ProgramTreeItemInfo& item, std::string& outTrace)
@@ -971,15 +1040,6 @@ bool TryReadFixedTableRealPageCodeForAI(
 
 	auto copyCurrentPage = [&](const std::string& openTrace) -> bool {
 		std::string copyTrace;
-		if (item.typeKey == "const_resource") {
-			ConstantTableEditor::Table rows;
-			const bool ok = ConstantTableEditor::Read(rows, copyTrace, outError);
-			outTrace = openTrace + "|" + copyTrace;
-			if (ok) {
-				outCode = ConstantTableEditor::Source(rows);
-			}
-			return ok;
-		}
 		if (!TryGetCurrentPageCodeLocalForAI(outCode, copyTrace, 6, 40)) {
 			outTrace = openTrace + "|copy_current_fixed_table_page_failed|" + copyTrace;
 			outError = "copy fixed table page code failed";
@@ -1194,11 +1254,10 @@ bool TryReadRealPageCodeForAI(
 			return false;
 		}
 		outAccessResult.ok = true;
-		outAccessResult.usedClipboardEmulation = item.typeKey != "const_resource";
+		outAccessResult.usedClipboardEmulation = true;
 		outAccessResult.capturedCustomFormat = false;
 		outAccessResult.textBytes = outCode.size();
-		outAccessResult.trace = trace + (item.typeKey == "const_resource"
-			? "|real_page_read=constant_table" : "|real_page_read=whole_page_copy");
+		outAccessResult.trace = trace + "|real_page_read=whole_page_copy";
 		return true;
 	}
 
@@ -1291,18 +1350,32 @@ bool TryResolveRealPageWriteBaseForAI(
 		std::string fixedTableTrace;
 		std::string fixedTableError;
 		if (TryReadFixedTableRealPageCodeForAI(item, fixedTableCode, fixedTableTrace, fixedTableError)) {
+			std::string writeBaseCode = fixedTableCode;
+			if (item.typeKey == "const_resource") {
+				std::string mirrorConstCode;
+				std::string mirrorConstError;
+				if (TryReadWorkspaceMirrorTextLocalForAI("src/.常量.txt", mirrorConstCode, mirrorConstError)) {
+					writeBaseCode = NormalizeRealCodeLineBreaksToCrLf(
+						MergeConstResourceLongTextPlaceholdersForAI(fixedTableCode, mirrorConstCode));
+					fixedTableTrace += "|const_long_text_placeholders_merged_from_mirror";
+				}
+				else {
+					fixedTableTrace += "|const_long_text_mirror_merge_failed:" + mirrorConstError;
+				}
+			}
+
 			outLiveTrace = fixedTableTrace + "|write_base=fixed_table_real_copy";
-			outCurrentCode = fixedTableCode;
-			const std::string fixedTableHash = BuildStableTextHashForRealCode(fixedTableCode);
+			outCurrentCode = writeBaseCode;
+			const std::string fixedTableHash = BuildStableTextHashForRealCode(writeBaseCode);
 			const bool cacheSeeded = !hasCache;
 			const bool cacheChanged = hasCache && outCacheEntry.codeHash != fixedTableHash;
-			PutPageCodeCacheEntryForAI(item, fixedTableCode, hasCache ? &outCacheEntry : nullptr, &outCacheEntry);
+			PutPageCodeCacheEntryForAI(item, writeBaseCode, hasCache ? &outCacheEntry : nullptr, &outCacheEntry);
 			outCacheRefreshed = cacheSeeded || cacheChanged;
 			if (!normalizedExpectedHash.empty() && fixedTableHash != normalizedExpectedHash) {
 				outError = "expected_base_hash mismatch; cache refreshed to fixed table real page code";
 				return false;
 			}
-			outBaseCode = fixedTableCode;
+			outBaseCode = writeBaseCode;
 			return true;
 		}
 		if (!fixedTableTrace.empty()) {
@@ -1413,30 +1486,6 @@ bool TryResolveSourceEditBaseForAI(
 	return true;
 }
 
-bool WriteConstantsWithSnapshotForAI(
-	const ProgramTreeItemInfo& item,
-	const ConstantTableEditor::Table& live,
-	const std::string& baseCode,
-	const std::string& newCode,
-	const std::string& snapshotNote,
-	PageCodeSnapshotEntry& snapshot,
-	e571::NativeRealPageAccessResult& write,
-	std::string& error)
-{
-	if (!ConstantTableEditor::Write(live, baseCode, newCode, write, error)) {
-		if (write.rollbackAttempted && !write.rollbackSucceeded) {
-			WorkspaceMirror::InvalidateMirror();
-		}
-		return false;
-	}
-
-	// 成功后才发布快照，正文取自写入前的原生记录，避免用长度标记恢复已删除的长文本。
-	PageCodeCacheManager::Instance().AddSnapshot(
-		item.name, item.typeKey, ConstantTableEditor::Source(live), snapshotNote, snapshot);
-	PutPageCodeCacheEntryForAI(item, write.pageCode, nullptr, nullptr);
-	return true;
-}
-
 bool TryWriteRealPageCodeForAI(
 	const ProgramTreeItemInfo& item,
 	const std::string& baseCode,
@@ -1458,24 +1507,6 @@ bool TryWriteRealPageCodeForAI(
 	outRollbackSucceeded = false;
 	outError.clear();
 
-	if (item.typeKey == "const_resource") {
-		ConstantTableEditor::Table live;
-		if (!OpenFixedTablePageForAI(item, outTrace) || !ConstantTableEditor::Read(live, outTrace, outError)) {
-			if (outError.empty()) {
-				outError = "open constant table failed";
-			}
-			return false;
-		}
-		e571::NativeRealPageAccessResult write{};
-		const bool ok = WriteConstantsWithSnapshotForAI(
-			item, live, baseCode, newCode, snapshotNote, outSnapshot, write, outError);
-		outTrace = std::move(write.trace);
-		outFinalCode = std::move(write.pageCode);
-		outRollbackAttempted = write.rollbackAttempted;
-		outRollbackSucceeded = write.rollbackSucceeded;
-		return ok;
-	}
-
 	const std::string& rollbackBaseCode =
 		(snapshotBaseCode != nullptr && !snapshotBaseCode->empty()) ? *snapshotBaseCode : baseCode;
 
@@ -1487,6 +1518,7 @@ bool TryWriteRealPageCodeForAI(
 		return false;
 	}
 
+	const std::string normalizedBaseCode = NormalizeRealCodeLineBreaksToCrLf(baseCode);
 	const std::string normalizedRollbackBaseCode = NormalizeRealCodeLineBreaksToCrLf(rollbackBaseCode);
 	const std::string normalizedNewCode = NormalizeRealCodeLineBreaksToCrLf(newCode);
 	const std::string preparedExpectedCode = NormalizeRealCodeLineBreaksToCrLf(
@@ -1661,8 +1693,12 @@ bool TryParseRealPageTextEditsFromJson(
 		}
 
 		RealPageTextEditRequest edit;
-		edit.oldText = GetTextArgumentUtf8ForAI(item, "old_text");
-		edit.newText = GetTextArgumentUtf8ForAI(item, "new_text");
+		edit.oldText = item.contains("old_text") && item["old_text"].is_string()
+			? Utf8ToLocalText(item["old_text"].get<std::string>())
+			: std::string();
+		edit.newText = item.contains("new_text") && item["new_text"].is_string()
+			? Utf8ToLocalText(item["new_text"].get<std::string>())
+			: std::string();
 		edit.replaceAll = item.contains("replace_all") && item["replace_all"].is_boolean()
 			? item["replace_all"].get<bool>()
 			: false;
@@ -3159,9 +3195,8 @@ std::string ExecuteMappedEditFileToolForAI(
 			"|item_data=" + std::to_string(item.itemData),
 		totalStart);
 
-	const std::string oldText = GetTextArgumentUtf8ForAI(args, "old_text");
-	const std::string newText = GetTextArgumentUtf8ForAI(args, "new_text");
-	const std::string expectedBaseHash = GetJsonStringArgumentLocal(args, "expected_base_hash");
+	const std::string oldText = GetJsonStringArgumentLocal(args, "old_text");
+	const std::string newText = GetJsonStringArgumentLocal(args, "new_text");
 	if (oldText.empty()) {
 		LogToolStageForAI("edit_file", "invalid_arguments|old_text_empty", totalStart);
 		return R"({"ok":false,"error":"old_text is required"})";
@@ -3170,7 +3205,7 @@ std::string ExecuteMappedEditFileToolForAI(
 	std::string error;
 	SourceEditBaseForAI editBase;
 	LogToolStageForAI("edit_file", "before_read_base", totalStart);
-	if (!TryResolveSourceEditBaseForAI(item, filePathUtf8, expectedBaseHash, editBase, error)) {
+	if (!TryResolveSourceEditBaseForAI(item, filePathUtf8, std::string(), editBase, error)) {
 		LogToolStageForAI(
 			"edit_file",
 			"after_read_base_failed|error=" + LocalToUtf8Text(error) +
@@ -3200,12 +3235,9 @@ std::string ExecuteMappedEditFileToolForAI(
 			"|trace=" + LocalToUtf8Text(editBase.trace),
 		totalStart);
 
+	size_t matchCount = 0;
 	std::string replacedCode;
-	std::vector<RealPageTextEditApplyResult> results;
-	const bool applied = ApplyMappedPageEditsForAI(
-		item, baseCode, { { oldText, newText, false } }, true, replacedCode, results, error);
-	const size_t matchCount = results.front().matchCount;
-	if (!applied) {
+	if (!ReplaceExactlyOnceForAI(baseCode, oldText, newText, replacedCode, matchCount)) {
 		LogToolStageForAI(
 			"edit_file",
 			"replace_match_failed|match_count=" + std::to_string(matchCount),
@@ -3325,7 +3357,6 @@ std::string ExecuteMappedMultiEditFileToolForAI(
 
 	const bool failOnUnmatched = GetJsonBoolArgument(args, "fail_on_unmatched", true);
 	const bool atomic = GetJsonBoolArgument(args, "atomic", true);
-	const std::string expectedBaseHash = GetJsonStringArgumentLocal(args, "expected_base_hash");
 
 	std::vector<RealPageTextEditRequest> edits;
 	std::string error;
@@ -3340,7 +3371,7 @@ std::string ExecuteMappedMultiEditFileToolForAI(
 	}
 
 	SourceEditBaseForAI editBase;
-	if (!TryResolveSourceEditBaseForAI(item, filePathUtf8, expectedBaseHash, editBase, error)) {
+	if (!TryResolveSourceEditBaseForAI(item, filePathUtf8, std::string(), editBase, error)) {
 		nlohmann::json r;
 		r["ok"] = false;
 		r["error"] = error;
@@ -3360,7 +3391,7 @@ std::string ExecuteMappedMultiEditFileToolForAI(
 
 	std::string candidateCode;
 	std::vector<RealPageTextEditApplyResult> applyResults;
-	ApplyMappedPageEditsForAI(item, baseCode, std::move(edits), false, candidateCode, applyResults, error);
+	ApplyRealPageTextEdits(baseCode, edits, false, candidateCode, applyResults, error);
 
 	size_t appliedCount = 0;
 	bool hasFailures = false;
@@ -3510,7 +3541,11 @@ std::string ExecuteMappedWriteFileToolForAI(
 	}
 	const std::string& baseCode = editBase.baseCode;
 
-	const std::string normalizedFullCode = NormalizeRealCodeLineBreaksToCrLf(fullCode);
+	std::string preparedFullCode = fullCode;
+	if (item.typeKey == "const_resource") {
+		preparedFullCode = MergeConstResourceLongTextPlaceholdersForAI(preparedFullCode, baseCode);
+	}
+	const std::string normalizedFullCode = NormalizeRealCodeLineBreaksToCrLf(preparedFullCode);
 	if (BuildStableTextHashForRealCode(normalizedFullCode) == BuildStableTextHashForRealCode(baseCode)) {
 		nlohmann::json r;
 		r["ok"] = true;
@@ -3590,8 +3625,8 @@ std::string ExecuteMappedDiffFileToolForAI(
 		const std::string newCode = GetJsonStringArgumentLocal(args, "new_code");
 		return newCode.empty() ? GetJsonStringArgumentLocal(args, "full_code") : newCode;
 	}();
-	const std::string oldText = GetTextArgumentUtf8ForAI(args, "old_text");
-	const std::string newText = GetTextArgumentUtf8ForAI(args, "new_text");
+	const std::string oldText = GetJsonStringArgumentLocal(args, "old_text");
+	const std::string newText = GetJsonStringArgumentLocal(args, "new_text");
 	const bool failOnUnmatched = GetJsonBoolArgument(args, "fail_on_unmatched", true);
 
 	std::string error;
@@ -3615,18 +3650,40 @@ std::string ExecuteMappedDiffFileToolForAI(
 	std::string candidateCode;
 	nlohmann::json editResults = nlohmann::json::array();
 	if (!newCodeInput.empty()) {
-		candidateCode = NormalizeRealCodeLineBreaksToCrLf(newCodeInput);
+		candidateCode = NormalizeRealCodeLineBreaksToCrLf(
+			item.typeKey == "const_resource"
+				? MergeConstResourceLongTextPlaceholdersForAI(newCodeInput, baseCode)
+				: newCodeInput);
 	}
-	else if (!oldText.empty() || args.contains("edits")) {
-		std::vector<RealPageTextEditRequest> edits;
-		if (!oldText.empty()) {
-			edits.push_back({ oldText, newText, false });
+	else if (!oldText.empty()) {
+		std::vector<RealPageTextEditRequest> edits = {
+			RealPageTextEditRequest{oldText, newText, false}
+		};
+		std::vector<RealPageTextEditApplyResult> applyResults;
+		if (!ApplyRealPageTextEdits(baseCode, edits, failOnUnmatched, candidateCode, applyResults, error)) {
+			nlohmann::json r;
+			r["ok"] = false;
+			r["error"] = error;
+			for (const auto& result : applyResults) {
+				editResults.push_back(BuildRealPageTextEditResultJsonForAI(result));
+			}
+			r["results"] = std::move(editResults);
+			return JsonToLocalTextForAI(r);
 		}
-		else if (!TryParseRealPageTextEditsFromJson(args, "edits", edits, error)) {
-			return JsonToLocalTextForAI({ {"ok", false}, {"error", error} });
+		for (const auto& result : applyResults) {
+			editResults.push_back(BuildRealPageTextEditResultJsonForAI(result));
+		}
+	}
+	else if (args.contains("edits")) {
+		std::vector<RealPageTextEditRequest> edits;
+		if (!TryParseRealPageTextEditsFromJson(args, "edits", edits, error)) {
+			nlohmann::json r;
+			r["ok"] = false;
+			r["error"] = error;
+			return JsonToLocalTextForAI(r);
 		}
 		std::vector<RealPageTextEditApplyResult> applyResults;
-		if (!ApplyMappedPageEditsForAI(item, baseCode, std::move(edits), failOnUnmatched, candidateCode, applyResults, error)) {
+		if (!ApplyRealPageTextEdits(baseCode, edits, failOnUnmatched, candidateCode, applyResults, error)) {
 			nlohmann::json r;
 			r["ok"] = false;
 			r["error"] = error;
@@ -3681,7 +3738,6 @@ std::string ExecuteMappedRestoreFileSnapshotToolForAI(
 	outOk = false;
 
 	const std::string snapshotId = GetJsonStringArgumentLocal(args, "snapshot_id");
-	const std::string expectedCurrentHash = GetJsonStringArgumentLocal(args, "expected_current_hash");
 	const bool restoreLatest = GetJsonBoolArgument(args, "restore_latest", snapshotId.empty());
 	if (!restoreLatest && snapshotId.empty()) {
 		return R"({"ok":false,"error":"snapshot_id is required when restore_latest is false"})";
@@ -3702,7 +3758,7 @@ std::string ExecuteMappedRestoreFileSnapshotToolForAI(
 	std::string currentCode;
 	bool cacheRefreshed = false;
 	std::uintptr_t baseEditorObject = 0;
-	if (!TryResolveRealPageWriteBaseForAI(item, expectedCurrentHash, false, baseCode, cacheEntry, trace, currentCode, cacheRefreshed, error, &baseEditorObject)) {
+	if (!TryResolveRealPageWriteBaseForAI(item, std::string(), false, baseCode, cacheEntry, trace, currentCode, cacheRefreshed, error, &baseEditorObject)) {
 		nlohmann::json r;
 		r["ok"] = false;
 		r["error"] = error;
@@ -3773,20 +3829,6 @@ std::string ExecuteMappedRestoreFileSnapshotToolForAI(
 	r["code"] = LocalToUtf8Text(finalCode);
 	outOk = true;
 	return JsonToLocalTextForAI(r);
-}
-
-void UpdateSourceMirrorForAI(const std::string& pathUtf8, const std::string& codeLocal, nlohmann::json& result)
-{
-	std::string error;
-	const bool updated = WorkspaceMirror::UpdateMirrorTextFile(pathUtf8, codeLocal, error);
-	result["workspace_mirror_updated"] = updated;
-	result["workspace_mirror_invalidated"] = !updated;
-	if (!updated) {
-		WorkspaceMirror::InvalidateMirror();
-		if (!error.empty()) {
-			result["workspace_mirror_update_error"] = LocalToUtf8Text(error);
-		}
-	}
 }
 
 std::string ExecuteFileMappedRealPageToolForAI(
@@ -3886,14 +3928,6 @@ std::string ExecuteFileMappedRealPageToolForAI(
 			"|type=" + programItem.typeKey +
 			"|item_data=" + std::to_string(programItem.itemData),
 		totalStart);
-
-	if (item.kind == "const_resource" && publicToolName != "read_real_file") {
-		// 对已解析的参数做往返检查，避免无法表示的正文（含 JSON Unicode 转义）被静默写成问号。
-		const std::string utf8 = args.dump();
-		if (ConvertCodePage(Utf8ToLocalText(utf8), CP_ACP, CP_UTF8) != utf8) {
-			return R"({"ok":false,"error":"constant text cannot be represented in the IDE code page"})";
-		}
-	}
 
 	std::string resultLocal;
 	LogToolStageForAI(
@@ -3998,19 +4032,28 @@ std::string ExecuteFileMappedRealPageToolForAI(
 		result["code_kind"] = "fixed_table_real_page";
 	}
 	if (ok && invalidateOnWrite && !noChanges) {
-		if ((item.kind == "const_resource" ||
-			(!item.fixedTable && GetActiveSourceEditModeForAI() == AISourceEditMode::MirrorSourceBase)) &&
-			result.contains("code") && result["code"].is_string()) {
-			UpdateSourceMirrorForAI(filePathUtf8, Utf8ToLocalText(result["code"].get<std::string>()), result);
-		}
-		else {
-			WorkspaceMirror::InvalidateMirror();
-			result["workspace_mirror_invalidated"] = true;
+		bool mirrorUpdated = false;
+		std::string mirrorUpdateError;
+		if (!item.fixedTable &&
+			GetActiveSourceEditModeForAI() == AISourceEditMode::MirrorSourceBase &&
+			result.contains("code") &&
+			result["code"].is_string()) {
+			const std::string finalCodeLocal = Utf8ToLocalText(result["code"].get<std::string>());
+			mirrorUpdated = WorkspaceMirror::UpdateMirrorTextFile(filePathUtf8, finalCodeLocal, mirrorUpdateError);
+			if (mirrorUpdated) {
+				result["workspace_mirror_updated"] = true;
+				result["workspace_mirror_invalidated"] = false;
+			}
 		}
 
-		if (item.kind == "const_resource") {
-			result["verified"] = true;
+		if (!mirrorUpdated) {
+			WorkspaceMirror::InvalidateMirror();
+			result["workspace_mirror_invalidated"] = true;
+			if (!mirrorUpdateError.empty()) {
+				result["workspace_mirror_update_error"] = LocalToUtf8Text(mirrorUpdateError);
+			}
 		}
+
 		if (item.fixedTable) {
 			result["code_kind"] = "fixed_table_real_page";
 			result["post_write_real_page_refreshed"] = true;

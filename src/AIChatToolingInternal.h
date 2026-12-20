@@ -38,9 +38,6 @@ struct ToolDialogRequest {
 	std::condition_variable cv;
 };
 
-// 复制当前 IDE 页并转成本地编码，供固定表读取和写后校验使用。
-bool TryGetCurrentPageCodeLocalForAI(std::string& code, std::string& trace, int maxAttempts, DWORD waitMs);
-
 // 获取 AI 对话主窗口句柄。
 HWND GetAIChatMainWindowForTooling();
 // 获取 AI 对话配置管理器。

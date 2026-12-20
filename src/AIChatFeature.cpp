@@ -1292,6 +1292,19 @@ std::string AutoAllowModeTitleLocal(bool enabled)
 		: LocalFromWide(L"\u9ed8\u8ba4\u8be2\u95ee\u5199\u5165\u64cd\u4f5c\uff0c\u70b9\u51fb\u5f00\u542f\u81ea\u52a8\u5141\u8bb8");
 }
 
+bool IsPlanModeWriteBlockedTool(const std::string& toolName)
+{
+	return _stricmp(toolName.c_str(), "edit_file") == 0 ||
+		_stricmp(toolName.c_str(), "multi_edit_file") == 0 ||
+		_stricmp(toolName.c_str(), "write_file") == 0 ||
+		_stricmp(toolName.c_str(), "restore_file_snapshot") == 0 ||
+		_stricmp(toolName.c_str(), "add_module_to_project") == 0 ||
+		_stricmp(toolName.c_str(), "remove_module_from_project") == 0 ||
+		_stricmp(toolName.c_str(), "add_support_library_to_project") == 0 ||
+		_stricmp(toolName.c_str(), "compile_with_output_path") == 0 ||
+		_stricmp(toolName.c_str(), "run_powershell_command") == 0;
+}
+
 bool IsToolRequiringWriteApproval(const std::string& toolName)
 {
 	return _stricmp(toolName.c_str(), "edit_file") == 0 ||
@@ -1301,13 +1314,6 @@ bool IsToolRequiringWriteApproval(const std::string& toolName)
 		_stricmp(toolName.c_str(), "add_module_to_project") == 0 ||
 		_stricmp(toolName.c_str(), "remove_module_from_project") == 0 ||
 		_stricmp(toolName.c_str(), "add_support_library_to_project") == 0;
-}
-
-bool IsPlanModeWriteBlockedTool(const std::string& toolName)
-{
-	return IsToolRequiringWriteApproval(toolName) ||
-		_stricmp(toolName.c_str(), "compile_with_output_path") == 0 ||
-		_stricmp(toolName.c_str(), "run_powershell_command") == 0;
 }
 
 std::string BuildPlanModeToolBlockedResult(const std::string& toolName)
@@ -1399,9 +1405,6 @@ std::string TruncateUtf8ForToolApproval(std::string text, size_t maxBytes)
 {
 	if (text.size() <= maxBytes) {
 		return text;
-	}
-	while (maxBytes > 0 && (static_cast<unsigned char>(text[maxBytes]) & 0xC0) == 0x80) {
-		--maxBytes;
 	}
 	text.resize(maxBytes);
 	text += "\n... truncated ...";

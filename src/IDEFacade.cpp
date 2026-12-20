@@ -1280,65 +1280,6 @@ bool IDEFacade::RunGetCaretColIndex(int& colIndex) const
 	return Invoke(FN_GET_CARET_COL_INDEX, PtrToDWORD(&colIndex), 0);
 }
 
-bool IDEFacade::TryGetConstResourceCell(int rowIndex, int colIndex, int type, std::string& text) const
-{
-	text.clear();
-	GET_PRG_TEXT_PARAM cell{};
-	cell.m_nRowIndex = rowIndex;
-	cell.m_nColIndex = colIndex;
-	if (!Invoke(FN_GET_PRG_TEXT, PtrToDWORD(&cell)) ||
-		cell.m_nBufSize < 0 || cell.m_nBufSize == (std::numeric_limits<int>::max)()) {
-		return false;
-	}
-	std::string buffer(static_cast<size_t>(cell.m_nBufSize) + 1, '\0');
-	cell.m_pBuf = buffer.data();
-	cell.m_nBufSize = static_cast<int>(buffer.size());
-	if (!Invoke(FN_GET_PRG_TEXT, PtrToDWORD(&cell)) || cell.m_nType != type || cell.m_blIsTitle) {
-		return false;
-	}
-	const size_t end = buffer.find('\0');
-	if (end == std::string::npos) {
-		return false;
-	}
-	buffer.resize(end);
-	text = std::move(buffer);
-	return true;
-}
-
-bool IDEFacade::TryGetConstResourceName(int rowIndex, std::string& name) const
-{
-	return TryGetConstResourceCell(rowIndex, 0, VT_CONST_RES_NAME, name);
-}
-
-bool IDEFacade::TryGetConstResourceValue(int rowIndex, std::string& value) const
-{
-	return TryGetConstResourceCell(rowIndex, 1, VT_CONST_RES_VAULE, value);
-}
-
-bool IDEFacade::TryGetConstResourceComment(int rowIndex, std::string& comment) const
-{
-	return TryGetConstResourceCell(rowIndex, 3, VT_CONST_RES_EXPLAIN, comment);
-}
-
-bool IDEFacade::TryGetActiveEditorVerticalScrollPos(int& position) const
-{
-	for (HWND mdiClient : CollectChildWindowsByClassLocal(GetMainWindow(), "MDIClient")) {
-		const HWND activeChild = reinterpret_cast<HWND>(SendMessageA(mdiClient, WM_MDIGETACTIVE, 0, 0));
-		for (HWND scrollBar : CollectChildWindowsByClassLocal(activeChild, "ScrollBar")) {
-			const LONG_PTR style = GetWindowLongPtrW(scrollBar, GWL_STYLE);
-			if ((style & (SBS_VERT | SBS_SIZEBOX | SBS_SIZEGRIP)) != SBS_VERT) {
-				continue;
-			}
-			SCROLLINFO info{ sizeof(info), SIF_POS };
-			if (GetScrollInfo(scrollBar, SB_CTL, &info)) {
-				position = info.nPos;
-				return true;
-			}
-		}
-	}
-	return false;
-}
-
 std::string IDEFacade::TrimAsciiSpace(const std::string& s)
 {
 	return TrimAsciiSpaceCopy(s);
