@@ -53,7 +53,7 @@ bool PageCodeCacheManager::Get(const std::string& pageName, const std::string& k
 	if (it == m_entries.end()) {
 		return false;
 	}
-	outEntry = it->second;
+	outEntry = it->second.current;
 	return true;
 }
 
@@ -68,14 +68,7 @@ void PageCodeCacheManager::Put(const PageCodeCacheEntry& entry)
 
 	std::lock_guard<std::mutex> lock(m_mutex);
 	const std::string key = BuildKey(saved.pageName, saved.kind);
-	const auto existing = m_entries.find(key);
-	if (existing != m_entries.end() && saved.snapshots.empty()) {
-		saved.snapshots = existing->second.snapshots;
-	}
-	if (saved.snapshots.size() > kMaxSnapshotsPerPage) {
-		saved.snapshots.erase(saved.snapshots.begin(), saved.snapshots.end() - static_cast<std::ptrdiff_t>(kMaxSnapshotsPerPage));
-	}
-	m_entries[key] = std::move(saved);
+	m_entries[key].current = std::move(saved);
 }
 
 void PageCodeCacheManager::Remove(const std::string& pageName, const std::string& kind)
@@ -101,7 +94,7 @@ bool PageCodeCacheManager::AddSnapshot(
 
 	std::lock_guard<std::mutex> lock(m_mutex);
 	const std::string key = BuildKey(pageName, kind);
-	PageCodeCacheEntry& entry = m_entries[key];
+	auto& [entry, snapshots] = m_entries[key];
 	entry.pageName = TrimAsciiCopyForCache(pageName);
 	entry.kind = ToLowerAsciiCopyForCache(TrimAsciiCopyForCache(kind));
 	if (entry.code.empty()) {
@@ -115,12 +108,12 @@ bool PageCodeCacheManager::AddSnapshot(
 	snapshot.code = NormalizeRealCodeLineBreaksToCrLf(code);
 	snapshot.note = note;
 	snapshot.createdAtTick = GetTickCount64();
-	snapshot.snapshotId = BuildSnapshotId(snapshot.code, entry.snapshots.size() + 1);
-	entry.snapshots.push_back(snapshot);
-	if (entry.snapshots.size() > kMaxSnapshotsPerPage) {
-		entry.snapshots.erase(entry.snapshots.begin(), entry.snapshots.end() - static_cast<std::ptrdiff_t>(kMaxSnapshotsPerPage));
+	snapshot.snapshotId = BuildSnapshotId(snapshot.code, snapshots.size() + 1);
+	snapshots.push_back(snapshot);
+	if (snapshots.size() > kMaxSnapshotsPerPage) {
+		snapshots.erase(snapshots.begin());
 	}
-	outSnapshot = snapshot;
+	outSnapshot = std::move(snapshot);
 	return true;
 }
 

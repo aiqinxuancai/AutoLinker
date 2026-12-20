@@ -17,6 +17,7 @@
 #include <vector>
 
 #include "Global.h"
+#include "IDEFacade.h"
 #include "MemFind.h"
 #include "PathHelper.h"
 #include "RealPageCodeToolSupport.h"
@@ -4184,6 +4185,72 @@ std::uintptr_t GetModuleImageEnd(std::uintptr_t moduleBase)
 	}
 }
 
+constexpr std::uintptr_t kE595ConstRowToResource = 0x4B9260;
+constexpr std::uintptr_t kE595GetResourceRecord = 0x4F4110;
+
+bool IsE595ConstResourceReadSupported(std::uintptr_t moduleBase)
+{
+	if (sizeof(void*) != 4 || moduleBase == 0) {
+		return false;
+	}
+
+	IMAGE_DOS_HEADER dos{};
+	IMAGE_NT_HEADERS32 nt{};
+	if (!TryReadMemoryBytesSafe(moduleBase, &dos, sizeof(dos)) ||
+		dos.e_magic != IMAGE_DOS_SIGNATURE || dos.e_lfanew != 0x100 ||
+		!TryReadMemoryBytesSafe(moduleBase + dos.e_lfanew, &nt, sizeof(nt)) ||
+		nt.Signature != IMAGE_NT_SIGNATURE || nt.FileHeader.Machine != IMAGE_FILE_MACHINE_I386 ||
+		nt.FileHeader.TimeDateStamp != 0x64F03484 ||
+		nt.OptionalHeader.Magic != IMAGE_NT_OPTIONAL_HDR32_MAGIC ||
+		nt.OptionalHeader.SizeOfImage != 0x349000) {
+		return false;
+	}
+
+	// 核对行映射、定长记录访问和短文本记录的读取规则，只启用已确认的 5.95 布局。
+	constexpr std::array<std::uint8_t, 24> rowMapping = {
+		0x8B, 0x41, 0x3C, 0x8B, 0x54, 0x24, 0x04, 0x50, 0x8B, 0x41, 0x50, 0x52,
+		0x50, 0xE8, 0x3E, 0xFF, 0xFF, 0xFF, 0x83, 0xC4, 0x0C, 0xC2, 0x04, 0x00,
+	};
+	constexpr std::array<std::uint8_t, 23> recordGetter = {
+		0x8B, 0x51, 0x04, 0x56, 0x8B, 0x74, 0x24, 0x08, 0x3B, 0xF2, 0x7D, 0x32,
+		0x8B, 0x41, 0x18, 0x85, 0xC0, 0x75, 0x04, 0x33, 0xC0, 0xEB, 0x03,
+	};
+	constexpr std::array<std::uint8_t, 16> textRecordLayout = {
+		0x66, 0x8B, 0x18, 0x8D, 0x70, 0x02, 0x56, 0xE8,
+		0xE5, 0x52, 0xFA, 0xFF, 0x03, 0xF0, 0x56, 0xE8,
+	};
+	return MatchRvaSignature(moduleBase, kE595ConstRowToResource, rowMapping) &&
+		MatchRvaSignature(moduleBase, kE595GetResourceRecord, recordGetter) &&
+		MatchRvaSignature(moduleBase, 0x4ED53F, textRecordLayout);
+}
+
+bool TryGetE595ConstResourceRecord(
+	std::uintptr_t moduleBase,
+	std::uintptr_t editorObject,
+	std::uintptr_t resourceTable,
+	int rowIndex,
+	std::uintptr_t& record,
+	int& recordSize)
+{
+	using FnRowToResource = int(__thiscall*)(void*, int);
+	using FnGetRecord = const char*(__thiscall*)(void*, int, int*);
+	const auto rowToResource = ResolveInternalAddress<FnRowToResource>(moduleBase, kE595ConstRowToResource);
+	const auto getRecord = ResolveInternalAddress<FnGetRecord>(moduleBase, kE595GetResourceRecord);
+	__try {
+		const int resourceIndex = rowToResource(reinterpret_cast<void*>(editorObject), rowIndex - 1);
+		if (resourceIndex < 0) {
+			record = 0;
+			return true; // 行映射返回负数表示已到表尾。
+		}
+		record = reinterpret_cast<std::uintptr_t>(
+			getRecord(reinterpret_cast<void*>(resourceTable), resourceIndex, &recordSize));
+		return record != 0;
+	}
+	__except (EXCEPTION_EXECUTE_HANDLER) {
+		return false;
+	}
+}
+
 bool IsRecognizedEditorPageType(unsigned int pageType)
 {
 	switch (pageType) {
@@ -7183,7 +7250,7 @@ bool CaptureCurrentSelectionCustomClipboardPayloadByEditor(
 	}
 
 	std::string clipboardTrace;
-	if (!WaitForFakeClipboardText(fakeClipboard, outText, &clipboardTrace)) {
+	if (outText != nullptr && !WaitForFakeClipboardText(fakeClipboard, outText, &clipboardTrace)) {
 		if (outTrace != nullptr) {
 			*outTrace = "copy_text_format_missing|" + copyTrace + "|" + clipboardTrace;
 		}
@@ -10280,6 +10347,90 @@ bool ReplaceRealPageCodeByProgramTreeItemData(
 	return ok;
 }
 
+struct ConstResourceBackup::Snapshot {
+	const std::uintptr_t moduleBase = reinterpret_cast<std::uintptr_t>(GetModuleHandleW(nullptr));
+	std::uintptr_t editorObject = 0;
+	CustomClipboardPayload payload;
+
+	bool IsCurrent() const
+	{
+		std::uintptr_t current = 0;
+		EditorDispatchTargetInfo editor{};
+		return IDEFacade::Instance().GetActiveWindowType() == IDEFacade::ActiveWindowType::ConstResource &&
+			TryReadMainEditorActiveEditorObjectFast(moduleBase, &current, nullptr) &&
+			current == editorObject && TryResolveInnerEditorObject(current, &editor) && editor.pageType == 6;
+	}
+
+	bool SelectTable(std::string& trace) const
+	{
+		if (!IsCurrent()) {
+			trace = "const_backup_editor_changed";
+			return false;
+		}
+		const auto& ide = IDEFacade::Instance();
+		ide.RunBlkClearAllDef();
+		if (!ide.RunMoveBlkSelAll()) {
+			ide.RunBlkClearAllDef();
+			trace = "const_backup_select_failed";
+			return false;
+		}
+		return true;
+	}
+
+	// 模拟剪贴板操作会泵送消息，切页后不能清理其他编辑器的选区。
+	bool ClearSelection(std::string& trace) const
+	{
+		if (!IsCurrent()) {
+			trace += "|const_backup_editor_changed";
+			return false;
+		}
+		IDEFacade::Instance().RunBlkClearAllDef();
+		return true;
+	}
+};
+
+ConstResourceBackup::ConstResourceBackup() = default;
+ConstResourceBackup::~ConstResourceBackup() = default;
+
+bool ConstResourceBackup::Capture(std::string& trace)
+{
+	snapshot_.reset();
+	auto snapshot = std::make_unique<Snapshot>();
+	if (!TryReadMainEditorActiveEditorObjectFast(snapshot->moduleBase, &snapshot->editorObject, &trace) ||
+		!snapshot->SelectTable(trace)) {
+		return false;
+	}
+
+	// 纯分隔行选区没有 CF_TEXT，只请求包含所有行的原生格式。
+	const bool copied = CaptureCurrentSelectionCustomClipboardPayloadByEditor(
+		snapshot->editorObject, snapshot->moduleBase, &snapshot->payload, nullptr, &trace);
+	if (!snapshot->ClearSelection(trace) || !copied) {
+		return false;
+	}
+	if (snapshot->payload.format < 0xC000 || snapshot->payload.ByteSize() == 0) {
+		trace += "|const_backup_missing_native_data";
+		return false;
+	}
+	snapshot_ = std::move(snapshot);
+	return true;
+}
+
+bool ConstResourceBackup::Restore(std::string& trace)
+{
+	if (!snapshot_) {
+		trace = "const_backup_unavailable";
+		return false;
+	}
+	if (!snapshot_->SelectTable(trace)) {
+		return false;
+	}
+
+	// 直接替换选区。先删除整表会在粘贴失败时丢失当前内容。
+	const bool pasted = PasteCustomClipboardPayloadByEditor(
+		snapshot_->editorObject, snapshot_->moduleBase, snapshot_->payload, &trace);
+	return snapshot_->ClearSelection(trace) && pasted;
+}
+
 bool ResolveCurrentActiveEditorObject(
 	std::uintptr_t moduleBase,
 	ActiveEditorObjectInfo* outInfo)
@@ -10352,6 +10503,114 @@ bool ResolveCurrentActiveEditorObject(
 	if (outInfo != nullptr) {
 		*outInfo = std::move(info);
 	}
+	return true;
+}
+
+bool TryReadConstResourceRecords(std::vector<ConstResourceRecord>& records,
+	std::string& formattedCode, bool allowInactive)
+{
+	records.clear();
+	formattedCode.clear();
+	if (GetACP() != 936) {
+		return false;
+	}
+	const auto moduleBase = reinterpret_cast<std::uintptr_t>(GetModuleHandleW(nullptr));
+	if (!IsE595ConstResourceReadSupported(moduleBase)) {
+		return false;
+	}
+
+	std::uintptr_t editorObject = 0;
+	EditorDispatchTargetInfo editor{};
+	if (!TryReadMainEditorActiveEditorObjectFast(moduleBase, &editorObject, nullptr) ||
+		!TryResolveInnerEditorObject(editorObject, &editor) || editor.pageType != 6) {
+		// 刷新镜像时直接查找常量表，避免改变用户正在编辑的页面。
+		constexpr unsigned int constTableItem = 6u << 28;
+		if (!allowInactive || !IsDirectGlobalSearchEditorResolveSupported() ||
+			!DebugResolveEditorObjectByProgramTreeItemDataNoActivate(
+				constTableItem, moduleBase, &editorObject, nullptr, nullptr, nullptr, nullptr) ||
+			!TryResolveInnerEditorObject(editorObject, &editor) || editor.pageType != 6) {
+			return false;
+		}
+	}
+
+	// 行映射会通过资源表虚方法跳过隐藏项，确认该入口来自同一个 IDE 模块。
+	const std::uintptr_t moduleEnd = GetModuleImageEnd(moduleBase);
+	std::uintptr_t resourceVtable = 0;
+	std::uintptr_t skipResourceMethod = 0;
+	if (!TryReadUIntPtrNoThrow(editor.innerObject, &resourceVtable) ||
+		resourceVtable < moduleBase || resourceVtable >= moduleEnd ||
+		!TryReadUIntPtrNoThrow(resourceVtable + 0x1C, &skipResourceMethod) ||
+		skipResourceMethod < moduleBase || skipResourceMethod >= moduleEnd) {
+		return false;
+	}
+
+	// 只在当前 UI 调用内使用原生地址。映射按可见资源顺序遍历，包含分隔行。
+	int resourceCount = 0;
+	if (!TryReadMemoryBytesSafe(editor.innerObject + 4, &resourceCount, sizeof(resourceCount)) ||
+		resourceCount < 0 || resourceCount == INT_MAX) {
+		return false;
+	}
+	constexpr size_t headerSize = sizeof(std::uint16_t);
+	constexpr char textTag = 0x1A;
+	std::vector<ConstResourceRecord> result;
+	std::string bytes;
+	for (int row = 1; row <= resourceCount; ++row) {
+		int size = 0;
+		std::uintptr_t record = 0;
+		if (!TryGetE595ConstResourceRecord(moduleBase, editorObject, editor.innerObject, row, record, size)) {
+			return false;
+		}
+		if (record == 0) {
+			break;
+		}
+		if (size < 5 || !IsReadableAddressRange(record, static_cast<size_t>(size))) {
+			return false;
+		}
+		bytes.resize(size);
+		if (!TryReadMemoryBytesSafe(record, bytes.data(), bytes.size())) {
+			return false;
+		}
+		std::uint16_t flags = 0;
+		std::memcpy(&flags, bytes.data(), sizeof(flags));
+		const size_t nameEnd = bytes.find('\0', headerSize);
+		if (nameEnd == std::string::npos) {
+			return false;
+		}
+		const size_t commentEnd = bytes.find('\0', nameEnd + 1);
+		if (commentEnd == std::string::npos || commentEnd + 1 >= bytes.size()) {
+			return false;
+		}
+
+		auto& item = result.emplace_back();
+		item.name = bytes.substr(headerSize, nameEnd - headerSize);
+		item.comment = bytes.substr(nameEnd + 1, commentEnd - nameEnd - 1);
+		item.isPublic = (flags & 0x02) != 0;
+		item.isLongText = (flags & 0x10) != 0;
+		item.isText = bytes[commentEnd + 1] == textTag;
+		if (!item.isText) {
+			if (item.isLongText) {
+				return false;
+			}
+			continue;
+		}
+
+		const size_t sizeOffset = commentEnd + 2;
+		const size_t valueStart = sizeOffset + sizeof(std::int32_t);
+		if (valueStart >= bytes.size() || bytes.back() != '\0') {
+			return false;
+		}
+		std::int32_t declaredSize = 0;
+		std::memcpy(&declaredSize, bytes.data() + sizeOffset, sizeof(declaredSize));
+		if (declaredSize <= 0 || static_cast<size_t>(declaredSize) != bytes.size() - valueStart ||
+			bytes.find('\0', valueStart) != bytes.size() - 1) {
+			return false;
+		}
+		item.text = bytes.substr(valueStart, declaredSize - 1);
+	}
+	if (!result.empty() && !TryFormatWholePageTextDirectByEditor(editorObject, moduleBase, &formattedCode, nullptr)) {
+		formattedCode.clear();
+	}
+	records = std::move(result);
 	return true;
 }
 

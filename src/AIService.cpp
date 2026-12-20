@@ -450,6 +450,41 @@ size_t GetCompactArrayLimit(std::string_view key)
 	return 6;
 }
 
+bool IsConstantTableRead(const nlohmann::json& row)
+{
+	if (!row.contains("returned_lines") || !row.contains("content") || !row["content"].is_string()) {
+		return false;
+	}
+	if (row.contains("mapped_kind") && row["mapped_kind"] == "const_resource") {
+		return true;
+	}
+	static const std::string path = LocalToUtf8("src/.常量.txt");
+	return row.contains("file_path") && row["file_path"].is_string() &&
+		ToLowerAsciiCopy(row["file_path"].get_ref<const std::string&>()) == path;
+}
+
+void KeepConstantTableContent(const std::string& content, nlohmann::json& row)
+{
+	// 一行对应一个常量。按行分页，即使单条长文本超出预算也完整保留。
+	constexpr size_t pageBytes = 32 * 1024;
+	size_t end = content.size();
+	if (end > pageBytes) {
+		size_t newline = content.rfind('\n', pageBytes - 1);
+		if (newline == std::string::npos) {
+			newline = content.find('\n', pageBytes);
+		}
+		if (newline != std::string::npos && newline + 1 < end) {
+			end = newline + 1;
+			row["truncated"] = true;
+			row["returned_lines"] = std::count(content.begin(), content.begin() + end, '\n');
+		}
+	}
+	row["content"] = content.substr(0, end);
+	if (row.value("truncated", false) && row.value("returned_lines", 0) > 0) {
+		row["next_offset"] = row.value("offset", 0) + row["returned_lines"].get<int>();
+	}
+}
+
 nlohmann::json CompactToolContextJsonValue(const nlohmann::json& value, std::string_view key, int depth)
 {
 	if (depth >= 6) {
@@ -474,22 +509,34 @@ nlohmann::json CompactToolContextJsonValue(const nlohmann::json& value, std::str
 	if (value.is_array()) {
 		const size_t limit = GetCompactArrayLimit(key);
 		nlohmann::json out = nlohmann::json::array();
-		for (size_t i = 0; i < value.size() && i < limit; ++i) {
-			out.push_back(CompactToolContextJsonValue(value[i], key, depth + 1));
+		// 批量读取时，常量表可能排在普通文件摘要的数量上限之后。
+		const bool batchRead = key == "files" && !value.empty() && value.front().is_object();
+		const size_t scanLimit = batchRead ? value.size() : (std::min)(value.size(), limit);
+		for (size_t i = 0; i < scanLimit; ++i) {
+			if (i < limit || IsConstantTableRead(value[i])) {
+				out.push_back(CompactToolContextJsonValue(value[i], key, depth + 1));
+			}
 		}
-		if (value.size() > limit) {
+		if (value.size() > out.size()) {
 			out.push_back({
 				{"_truncated", true},
-				{"omitted_items", value.size() - limit}
+				{"omitted_items", value.size() - out.size()}
 			});
 		}
 		return out;
 	}
 
 	if (value.is_object()) {
+		const bool constantTable = IsConstantTableRead(value);
 		nlohmann::json out = nlohmann::json::object();
 		for (auto it = value.begin(); it != value.end(); ++it) {
+			if (constantTable && (it.key() == "code" || it.key() == "content")) {
+				continue;
+			}
 			out[it.key()] = CompactToolContextJsonValue(it.value(), it.key(), depth + 1);
+		}
+		if (constantTable) {
+			KeepConstantTableContent(value["content"].get_ref<const std::string&>(), out);
 		}
 		return out;
 	}
@@ -515,6 +562,17 @@ CompactToolResultPayload BuildCompactToolResultPayload(const std::string& toolNa
 	try {
 		nlohmann::json parsed = nlohmann::json::parse(resultUtf8);
 		nlohmann::json compact = CompactToolContextJsonValue(parsed, "", 0);
+		if (toolName == "read_files" && compact.contains("files")) {
+			int lines = 0;
+			for (const auto& row : compact["files"]) {
+				lines += row.value("returned_lines", 0);
+				if (row.contains("next_offset") || row.contains("_truncated")) {
+					compact["truncated"] = true;
+					compact["all_ok"] = false;
+				}
+			}
+			compact["returned_lines"] = lines;
+		}
 		if (!compact.is_object()) {
 			payload.jsonValue = {
 				{"tool_name", toolName},
@@ -1408,7 +1466,7 @@ nlohmann::json BuildPublicToolCatalog()
 	});
 	tools.push_back({
 		{"name", "read_file"},
-		{"description", "Read one text file from the current e-packager workspace mirror. Call refresh_workspace_mirror once before this in each conversation round when fresh IDE edits may exist. Returns cat -n style numbered mirror text. Paths are mirror-relative."},
+		{"description", "Read a mirror-relative file as numbered text with code_hash. Call refresh_workspace_mirror before the first read each round. In the constant table, preserve the #e2txt_long_text# prefix and backslash escapes."},
 		{"inputSchema", {
 			{"type", "object"},
 			{"properties", {
@@ -1445,7 +1503,7 @@ nlohmann::json BuildPublicToolCatalog()
 	});
 	tools.push_back({
 		{"name", "read_real_file"},
-		{"description", "Read one current-project source file directly from the live IDE page mapped by mirror-relative file_path. Returns real_source code, code_hash and cat -n style content. When this tool is available, call it immediately before edit_file/multi_edit_file/write_file/diff_file for the same file_path, and base old_text/full_code/expected_base_hash on its real_source/code_hash."},
+		{"description", "Read the live IDE page for a mirror-relative file_path before editing. Use its source without line numbers and code_hash for edits and diffs. Preserve the #e2txt_long_text# prefix and backslash escapes in the constant table."},
 		{"inputSchema", {
 			{"type", "object"},
 			{"properties", {
@@ -1459,11 +1517,12 @@ nlohmann::json BuildPublicToolCatalog()
 	});
 	tools.push_back({
 		{"name", "edit_file"},
-		{"description", "Edit one current-project source file by mirror-relative file_path. Writes go to the live IDE page. In mirror-source-base mode, successful writes update the workspace mirror in place when possible; fixed-table writes or mirror sync failures invalidate the mirror."},
+		{"description", "Edit one current-project source file by mirror-relative file_path. Writes go to the live IDE page. Keep the #e2txt_long_text# prefix and escapes in the constant table. Constant edits sync the mirror in both modes."},
 		{"inputSchema", {
 			{"type", "object"},
 			{"properties", {
 				{"file_path", {{"type", "string"}}},
+				{"expected_base_hash", {{"type", "string"}}},
 				{"old_text", {{"type", "string"}}},
 				{"new_text", {{"type", "string"}}}
 			}},
@@ -1473,11 +1532,12 @@ nlohmann::json BuildPublicToolCatalog()
 	});
 	tools.push_back({
 		{"name", "multi_edit_file"},
-		{"description", "Apply multiple text edits to one current-project source file. Writes go to the live IDE page. In mirror-source-base mode, successful writes update the workspace mirror in place when possible; fixed-table writes or mirror sync failures invalidate the mirror."},
+		{"description", "Apply multiple text edits to one current-project source file. Writes go to the live IDE page. Keep the #e2txt_long_text# prefix and escapes in the constant table. Constant edits sync the mirror in both modes."},
 		{"inputSchema", {
 			{"type", "object"},
 			{"properties", {
 				{"file_path", {{"type", "string"}}},
+				{"expected_base_hash", {{"type", "string"}}},
 				{"edits", {{"type", "array"}, {"items", {
 					{"type", "object"},
 					{"properties", {
@@ -1497,7 +1557,7 @@ nlohmann::json BuildPublicToolCatalog()
 	});
 	tools.push_back({
 		{"name", "write_file"},
-		{"description", "Overwrite one current-project source file with full_code. expected_base_hash may be provided to detect stale source before writing. Writes go to the live IDE page. In mirror-source-base mode, successful writes update the workspace mirror in place when possible; fixed-table writes or mirror sync failures invalidate the mirror."},
+		{"description", "Overwrite a live IDE page with complete, unnumbered full_code. Use expected_base_hash to detect stale source. For partial reads use edit_file. Preserve the #e2txt_long_text# prefix and backslash escapes in the constant table."},
 		{"inputSchema", {
 			{"type", "object"},
 			{"properties", {
@@ -1544,6 +1604,7 @@ nlohmann::json BuildPublicToolCatalog()
 			{"type", "object"},
 			{"properties", {
 				{"file_path", {{"type", "string"}}},
+				{"expected_current_hash", {{"type", "string"}}},
 				{"snapshot_id", {{"type", "string"}}},
 				{"restore_latest", {{"type", "boolean"}}}
 			}},
@@ -2092,6 +2153,10 @@ std::vector<std::string> SelectGeminiToolNames(
 		AddUniqueToolName(names, "extract_web_document");
 	};
 
+	if (ContainsAnyText(latestUserText, { "常量", "长文本", "版本号", "constant" })) {
+		addFileReadTools();
+		addEditTools();
+	}
 	if (ContainsAnyText(text, { "fetch_url", "extract_web_document", "http://", "https://", "URL", "url", "网页", "文档", "联网" })) {
 		addWebTools();
 	}
@@ -2198,6 +2263,12 @@ nlohmann::json BuildResponsesToolDefinitions(
 	return tools;
 }
 
+constexpr char kConstantFileRule[] =
+	"通过普通文件工具读写常量表 src/.常量.txt。返回 next_offset 时，将它作为 offset 继续读取。"
+	"修改时去掉显示行号，以 code_hash 作为 expected_base_hash，优先用 edit_file 精确替换含常量名的行。"
+	"整表写入前先读完所有行。若旧版 IDE 仅返回 <文本长度: N>，请保留该占位符。"
+	"长文本写作 \"“#e2txt_long_text#正文”\"，回车、换行、制表符、反斜杠、英文双引号分别写作 \\r、\\n、\\t、\\\\、\\x22。\n";
+
 std::string BuildChatSystemPrompt(const AISettings& settings)
 {
 	std::string projectName;
@@ -2217,8 +2288,8 @@ std::string BuildChatSystemPrompt(const AISettings& settings)
 	const std::string projectType = DetectProjectTypeText();
 	const bool mirrorSourceBase = settings.sourceEditMode == AISourceEditMode::MirrorSourceBase;
 	const std::string sourceReadRule = mirrorSourceBase
-		? "4) 用 list_files 定位文件，用 search_code 搜索内容；多个基础函数名/关键字用 search_code.patterns 一次批量搜索；需要同时查看多个候选源码时优先用 read_files，单文件才用 read_file；写入工具以 read_file/read_files 的镜像文本作为匹配和哈希基准。\n"
-		: "4) 用 list_files 定位文件，用 search_code 搜索内容；多个基础函数名/关键字用 search_code.patterns 一次批量搜索；需要同时查看多个候选源码时优先用 read_files，单文件才用 read_file；可用 read_file/read_files 查看解包镜像；编辑当前工程源码前，先用 read_real_file 读取同一 file_path 的 IDE 真实页文本。\n";
+		? "4) 用 list_files 定位文件，用 search_code 搜索内容；多个基础函数名/关键字用 search_code.patterns 一次批量搜索；需要同时查看多个候选源码时优先用 read_files，单文件才用 read_file；按文件编辑时以 read_file/read_files 的镜像文本作为匹配和哈希基准。\n"
+		: "4) 用 list_files 定位文件，用 search_code 搜索内容；多个基础函数名/关键字用 search_code.patterns 一次批量搜索；需要同时查看多个候选源码时优先用 read_files，单文件才用 read_file；可用 read_file/read_files 查看解包镜像；按文件编辑当前工程源码前，先用 read_real_file 读取同一 file_path 的 IDE 真实页文本。\n";
 	{
 		std::string prompt =
 			"你是AutoLinker，一个内置于易语言IDE的插件形式的助手。\n"
@@ -2230,18 +2301,18 @@ std::string BuildChatSystemPrompt(const AISettings& settings)
 			"2) 每轮对话第一次 list_files / search_code / read_file / read_files 前，先调用一次 refresh_workspace_mirror，以读取用户可能在 IDE 中手工修改后的最新内存源码。\n"
 			"3) refresh_workspace_mirror 会优先用 e-packager unpack --main-only 只刷新当前 .e/.ec 主工程代码；没有可复用镜像时会完整构建一次。\n"
 			+ sourceReadRule +
-			"5) 修改当前工程源码时只能用 edit_file / multi_edit_file / write_file / diff_file / restore_file_snapshot，并以 file_path 作为目标。\n"
+			"5) 按文件编辑时用 edit_file / multi_edit_file / write_file / diff_file / restore_file_snapshot，以 file_path 作为目标。\n"
 			+ std::string(mirrorSourceBase
 				? "6) edit_file / multi_edit_file / write_file / diff_file 的匹配和 expected_base_hash 校验基于 read_file/read_files 的镜像文本；大块修改优先基于 read_file/read_files 生成 full_code 后调用 write_file，避免反复 exact old_text 失败。\n"
-				  "7) 写入前不会读取真实页源码；写入仍会按 file_path 映射到 IDE 程序项并整页写回。\n"
-				: "6) 当前工具列表提供 read_real_file：编辑 src/*.txt 或固定表文件前，必须先对同一 file_path 调用 read_real_file；edit_file / multi_edit_file / write_file / diff_file 的 old_text、full_code 和 expected_base_hash 应基于 read_real_file 返回的 real_source/code_hash，不要用 read_file 的 mirror_source 作为编辑基准。\n"
-				  "7) edit_file / write_file 会把 file_path 映射到 IDE 真实程序项，基于真实页文本匹配，再整页写回。\n")
-			+ "8) 写入成功后优先同步当前镜像；只有固定表或同步失败时镜像才会过期并在下次 read_file / read_files / search_code / list_files 时重新解包。\n"
+				  "7) 按文件写入时，file_path 映射到 IDE 程序项，常量表还会核对实时值。\n"
+				: "6) 通过文件工具编辑 src/*.txt 或固定表文件前，先对同一 file_path 调用 read_real_file；edit_file / multi_edit_file / write_file / diff_file 的 old_text、full_code 和 expected_base_hash 应基于 read_real_file 返回的源码和 code_hash，不要用 read_file 的 mirror_source 作为编辑基准。\n"
+				  "7) edit_file / multi_edit_file / write_file 会把 file_path 映射到 IDE 程序项并写入修改。\n")
+			+ "8) 写入常量表后同步当前镜像。其他文件以返回的 workspace_mirror_invalidated 判断下次读取是否需要重新解包。\n"
 			"9) src/*.xml 是窗口界面 XML，只读；窗口程序集代码应编辑对应 src/*.txt。\n"
 			"10) ecom/、elib/、header/ 是依赖/公开信息参考，可读可搜但不可写。\n"
 			"11) 固定表文件 src/.数据类型.txt、src/.DLL声明.txt、src/.常量.txt、src/.全局变量.txt 可作为对应真实表页的编辑目标。\n"
 			"12) 需要预览改动用 diff_file；需要回滚最近写入用 restore_file_snapshot。\n"
-			"13) 通常我们只读取常量，不编辑和写入常量值，因为会覆盖一些长文本常量无法正确覆盖，所以我们通常用固定的程序集变量或局部变量来写固定的值，但需要给与一些注释，不要看起来像是魔法数字或文本。\n"
+			"13) " + kConstantFileRule +
 			"14) 只有用户要求编译验证时，才调用compile_with_output_path。编译前可用 get_current_eide_info 确认 project_type 和可用编译模式。\n"
 			"15) 除非用户明确要求搜索、刷新、列出、添加或移除模块/支持库，否则不要调用 refresh_dependency_catalog、search_available_modules、search_available_support_libraries、list_imported_modules、add_module_to_project、remove_module_from_project、add_support_library_to_project。\n\n"
 			"其他工具：\n"
@@ -2294,6 +2365,7 @@ std::string BuildGeminiChatSystemPrompt(const AISettings& settings, bool minimal
 		"不要臆测当前页面、模块、支持库或源码内容。\n"
 		"如果需要读取网页或文档，优先调用 extract_web_document；需要原始响应时调用 fetch_url。\n"
 		"除非用户明确要求搜索、刷新、列出、添加或移除模块/支持库，否则不要调用依赖管理工具。\n"
+		+ std::string(kConstantFileRule) +
 		"如果工具不可用或调用失败，说明限制并基于已有信息继续。\n"
 		"只输出对用户有用的结果，不输出内部推理过程。\n";
 

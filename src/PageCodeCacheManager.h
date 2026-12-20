@@ -27,7 +27,6 @@ struct PageCodeCacheEntry {
 	std::string code;
 	std::string codeHash;
 	ULONGLONG updatedAtTick = 0;
-	std::vector<PageCodeSnapshotEntry> snapshots;
 };
 
 // 当前进程内的真实页面源码缓存管理器。
@@ -61,6 +60,12 @@ private:
 
 	static std::string BuildKey(const std::string& pageName, const std::string& kind);
 
+	// 历史记录只在访问快照时读取，普通页读写无需复制整组长文本。
+	struct PageState {
+		PageCodeCacheEntry current;
+		std::vector<PageCodeSnapshotEntry> snapshots;
+	};
+
 	mutable std::mutex m_mutex;
-	std::unordered_map<std::string, PageCodeCacheEntry> m_entries;
+	std::unordered_map<std::string, PageState> m_entries;
 };

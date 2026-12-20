@@ -17,6 +17,7 @@
 
 #include "..\\thirdparty\\json.hpp"
 
+#include "ConstantTableEditor.h"
 #include "EPackagerIntegration.h"
 #include "Global.h"
 
@@ -508,6 +509,19 @@ bool ParseMetadata(MirrorState& state, std::string& outError)
 	return true;
 }
 
+// 解包器可能只输出长文本长度，磁盘回退还可能缺少未保存的编辑。统一用 IDE 当前正文刷新。
+bool RefreshConstantSource(const std::filesystem::path& root, std::string& outError)
+{
+#if defined(_M_IX86)
+	std::string code;
+	if (ConstantTableEditor::TryReadMirrorSource(code)) {
+		const auto path = root / L"src" / L".常量.txt";
+		return WriteUtf8BomFile(path, Utf8FromLocal(code), outError);
+	}
+#endif
+	return true;
+}
+
 bool RebuildMirrorLocked(const std::filesystem::path& sourcePath, std::string& outError)
 {
 	RemoveMirrorRootIfSafe(g_state.mirrorRoot);
@@ -565,7 +579,7 @@ bool RebuildMirrorLocked(const std::filesystem::path& sourcePath, std::string& o
 		return false;
 	}
 
-	if (!ParseMetadata(g_state, outError)) {
+	if (!ParseMetadata(g_state, outError) || !RefreshConstantSource(g_state.mirrorRoot, outError)) {
 		RemoveMirrorRootIfSafe(g_state.mirrorRoot);
 		g_state = {};
 		return false;
@@ -644,7 +658,7 @@ bool RefreshMirrorMainOnlyLocked(const std::filesystem::path& sourcePath, std::s
 		return false;
 	}
 
-	if (!ParseMetadata(g_state, outError)) {
+	if (!ParseMetadata(g_state, outError) || !RefreshConstantSource(g_state.mirrorRoot, outError)) {
 		g_state.valid = false;
 		return false;
 	}
@@ -800,7 +814,7 @@ bool UpdateMirrorTextFile(
 	}
 
 	g_state.valid = true;
-	OutputStringToELog("[WorkspaceMirror] mirror text file updated: " + relativePathUtf8);
+	OutputStringToELog("[WorkspaceMirror] mirror text file updated: " + LocalFromUtf8(relativePathUtf8));
 	return true;
 }
 

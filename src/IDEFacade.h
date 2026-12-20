@@ -105,6 +105,14 @@ public:
 	bool RunClipSetEprgData(const std::vector<uint8_t>& data) const;
 	bool RunGetCaretRowIndex(int& rowIndex) const;
 	bool RunGetCaretColIndex(int& colIndex) const;
+
+	// 从当前常量表读取实际单元格文本，行索引采用 IDE 坐标。
+	bool TryGetConstResourceName(int rowIndex, std::string& name) const;
+	bool TryGetConstResourceValue(int rowIndex, std::string& value) const;
+	// 获取常量表指定可见行的备注，包含空名分隔行。
+	bool TryGetConstResourceComment(int rowIndex, std::string& comment) const;
+	// 读取当前编辑页的垂直滚动位置。
+	bool TryGetActiveEditorVerticalScrollPos(int& position) const;
 	bool RunGetNumEcom(int& count) const;
 	bool RunGetEcomFileName(int index, std::string& path) const;
 	bool RunGetNumLib(int& count) const;
@@ -211,6 +219,8 @@ public:
 	bool HandleMainWindowCommand(WPARAM wParam);
 
 private:
+	// 读取匹配类型的常量表单元格，跳过标题和无效行。
+	bool TryGetConstResourceCell(int rowIndex, int colIndex, int type, std::string& text) const;
 	IDEFacade() = default;
 	// 内部工具：构建当前页快照并拆分函数块。
 	bool BuildCurrentPageSnapshot(PageCodeSnapshot& outSnapshot) const;
