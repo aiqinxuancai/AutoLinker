@@ -10,13 +10,9 @@ AutoLinker 是易语言的 AI Agent 支持库，通过逆向让 AI 全自动编�
 > 📖 [易语言 × AI Agent 实践白皮书](https://github.com/aiqinxuancai/Awesome-E-Agent) ·
 > 📖 [e-packager：拆解 .e 为 txt 修改后再打包](https://github.com/aiqinxuancai/e-packager)
 
-仓库另包含 [EideCore 独立工程与编译核心](EideCore/README.md)：三个 x86 项目共用可重定位 COFF 核心，生成原生 DLL、静态 LIB 和 Console，在当前进程内加载、序列化、编译工程，无需原 IDE EXE 或旁置核心 DLL。链接器、支持库等通过外部目录提供；目前仍属于尚未完成全部 GUI 死代码裁剪及重定位审计的实验实现。
-
 ## 快速开始
 
-下载 Release 后，将 `AutoLinker.fne` 放入易语言 `lib` 目录并启用该支持库。
-
-支持下限为易语言 **5.6 / x86**，主要开发环境为 5.95；实际操作须通过 ABI 布局和入口校验。窗口事务已在 5.6、5.71、5.95 及 5.95 增强补丁 v1.1 上实测；5.93→5.95 正版补丁仅完成 ABI 验证，运行验证受加密狗授权限制。未知版本不按版本号自动放行，详见 [兼容报告](docs/test-results/restore-abi-compatibility-20261108/README.md)。
+下载 Release 后，将 `AutoLinker.fne` 放入易语言 `lib` 目录并启用该支持库。建议使用e5.95版本，不保证旧版本兼容。
 
 > 🔧 [AI / MCP 功能配置指南（API Key、中转站、各平台配置）](./CONFIG.md)
 >
