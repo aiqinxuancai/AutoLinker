@@ -26,7 +26,8 @@ AutoLinker 是易语言的 AI Agent 支持库，通过逆向让 AI 全自动编�
 
 ### ⭐ AI Agent 会话页签
 告诉 AI 你要做什么，它会自动搜索、读取、编辑当前工程源码，并支持多协议流式对话（OpenAI Chat / OpenAI Responses / Claude / Gemini）、多模态图片输入、计划模式与长期目标模式。
-<img width="510" height="677" alt="image" src="https://github.com/user-attachments/assets/fe36b233-c2eb-421c-9545-ad884149c672" />
+
+<img width="534" height="774" alt="image" src="https://github.com/user-attachments/assets/9dff537f-8e34-4bde-a427-28a51f9f6852" />
 
 
 - **五级权限策略与命令白名单**：将源码写入与本机命令执行彻底解耦，提供「手动 / 只读 / 自动允许源码修改 / 命令白名单 / 全自动」五档模式切换，支持持久化只读命令白名单；Windows 10/11 优先使用原生 **ConPTY** 执行命令并清洗 ANSI 转义与实时回显尾部输出。
